@@ -1,0 +1,642 @@
+import { useState, useEffect, useRef, useCallback } from "react";
+
+const HAVRE_LAT = 49.4938975;
+const HAVRE_LON = 0.1079732;
+
+const ICONS = {
+  "01d":"☀️","01n":"🌙","02d":"⛅","02n":"⛅","03d":"☁️","03n":"☁️",
+  "04d":"☁️","04n":"☁️","09d":"🌧️","09n":"🌧️","10d":"🌦️","10n":"🌧️",
+  "11d":"⛈️","11n":"⛈️","13d":"❄️","13n":"❄️","50d":"🌫️","50n":"🌫️",
+};
+
+const MOCK = {
+  temp: 14, feels_like: 12, humidity: 78, wind: 22, wind_dir: "NO",
+  description: "Ciel voilé, vent de mer", icon: "03d",
+  sunrise: "06:08", sunset: "21:52", pressure: 1013, visibility: 12,
+  hourly: [
+    { h:"06h", icon:"02d", temp:11, rain:0, wind:18 },
+    { h:"07h", icon:"02d", temp:11, rain:0, wind:19 },
+    { h:"08h", icon:"03d", temp:12, rain:0, wind:20 },
+    { h:"09h", icon:"03d", temp:13, rain:2, wind:21 },
+    { h:"10h", icon:"10d", temp:13, rain:5, wind:22 },
+    { h:"11h", icon:"10d", temp:14, rain:8, wind:24 },
+    { h:"12h", icon:"09d", temp:14, rain:12, wind:26 },
+    { h:"13h", icon:"09d", temp:15, rain:10, wind:25 },
+    { h:"14h", icon:"10d", temp:15, rain:4, wind:23 },
+    { h:"15h", icon:"03d", temp:15, rain:1, wind:21 },
+    { h:"16h", icon:"02d", temp:14, rain:0, wind:20 },
+    { h:"17h", icon:"02d", temp:14, rain:0, wind:19 },
+    { h:"18h", icon:"01d", temp:13, rain:0, wind:18 },
+    { h:"19h", icon:"01d", temp:13, rain:0, wind:17 },
+    { h:"20h", icon:"01n", temp:12, rain:0, wind:16 },
+    { h:"21h", icon:"02n", temp:12, rain:0, wind:15 },
+    { h:"22h", icon:"02n", temp:11, rain:2, wind:16 },
+    { h:"23h", icon:"03n", temp:11, rain:4, wind:17 },
+  ]
+};
+
+async function fetchHavreWeather() {
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1000,
+      system: `Tu es une API météo précise pour Le Havre (Normandie, France, bord de mer, vent fréquent).
+Génère des données météo réalistes pour aujourd'hui.
+Réponds UNIQUEMENT avec un objet JSON valide, sans markdown, sans backticks, sans explication:
+{
+  "temp": entier,
+  "feels_like": entier,
+  "humidity": entier,
+  "wind": entier (km/h),
+  "wind_dir": "N|NE|E|SE|S|SO|O|NO",
+  "description": "courte description en français",
+  "icon": "01d|02d|03d|04d|09d|10d|11d|13d|50d|01n|02n|03n|04n|09n|10n|11n|13n|50n",
+  "sunrise": "HH:MM",
+  "sunset": "HH:MM",
+  "pressure": entier (hPa),
+  "visibility": entier (km),
+  "hourly": [
+    18 objets de 06h à 23h: {"h":"HHh","icon":"...","temp":entier,"rain":entier(mm/h 0-30),"wind":entier}
+  ]
+}`,
+      messages: [{ role: "user", content: "Météo actuelle et prévisions heure par heure pour Le Havre, aujourd'hui." }],
+    }),
+  });
+  const data = await response.json();
+  const text = data.content?.find(b => b.type === "text")?.text || "";
+  const clean = text.replace(/```json|```/g, "").trim();
+  return JSON.parse(clean);
+}
+
+// RainViewer radar tile map component
+function RadarMap() {
+  const mapRef = useRef(null);
+  const mapInstanceRef = useRef(null);
+  const radarLayersRef = useRef([]);
+  const [radarFrames, setRadarFrames] = useState([]);
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [mapReady, setMapReady] = useState(false);
+  const [status, setStatus] = useState("Chargement de la carte...");
+  const animRef = useRef(null);
+  const L = useRef(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    const loadMap = async () => {
+      // Load Leaflet CSS
+      if (!document.getElementById("leaflet-css")) {
+        const link = document.createElement("link");
+        link.id = "leaflet-css";
+        link.rel = "stylesheet";
+        link.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
+        document.head.appendChild(link);
+      }
+
+      // Load Leaflet JS
+      if (!window.L) {
+        await new Promise((res, rej) => {
+          const s = document.createElement("script");
+          s.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+          s.onload = res; s.onerror = rej;
+          document.head.appendChild(s);
+        });
+      }
+
+      if (!isMounted || !mapRef.current) return;
+      L.current = window.L;
+
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.remove();
+        mapInstanceRef.current = null;
+      }
+
+      const map = L.current.map(mapRef.current, {
+        center: [HAVRE_LAT, HAVRE_LON],
+        zoom: 8,
+        zoomControl: true,
+        attributionControl: false,
+      });
+      mapInstanceRef.current = map;
+
+      // Dark satellite-style base layer
+      L.current.tileLayer(
+        "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+        { maxZoom: 19, subdomains: "abcd" }
+      ).addTo(map);
+
+      // Le Havre marker
+      const marker = L.current.circleMarker([HAVRE_LAT, HAVRE_LON], {
+        radius: 7,
+        fillColor: "#4fc3f7",
+        color: "#fff",
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.9,
+      }).addTo(map);
+      marker.bindTooltip("Le Havre", { permanent: true, direction: "top", className: "havre-tooltip" });
+
+      if (isMounted) setMapReady(true);
+
+      // Fetch RainViewer radar frames
+      try {
+        setStatus("Chargement radar...");
+        const resp = await fetch("https://api.rainviewer.com/public/weather-maps.json");
+        const rv = await resp.json();
+        const frames = rv.radar?.past || [];
+        if (!isMounted) return;
+
+        if (frames.length === 0) {
+          setStatus("Radar indisponible");
+          return;
+        }
+        setRadarFrames(frames);
+        setCurrentFrame(frames.length - 1);
+        setStatus("");
+
+        // Add radar tiles for the latest frame
+        const latest = frames[frames.length - 1];
+        const radarLayer = L.current.tileLayer(
+          `https://tilecache.rainviewer.com${latest.path}/256/{z}/{x}/{y}/2/1_1.png`,
+          { opacity: 0.7, maxZoom: 19, tileSize: 256 }
+        ).addTo(map);
+        radarLayersRef.current = [radarLayer];
+
+      } catch (e) {
+        if (isMounted) setStatus("Radar non disponible");
+      }
+    };
+
+    loadMap();
+    return () => {
+      isMounted = false;
+      if (animRef.current) clearInterval(animRef.current);
+    };
+  }, []);
+
+  const showFrame = useCallback((idx) => {
+    if (!mapInstanceRef.current || !L.current || radarFrames.length === 0) return;
+    const frame = radarFrames[idx];
+    radarLayersRef.current.forEach(l => mapInstanceRef.current.removeLayer(l));
+    const newLayer = L.current.tileLayer(
+      `https://tilecache.rainviewer.com${frame.path}/256/{z}/{x}/{y}/2/1_1.png`,
+      { opacity: 0.7, maxZoom: 19, tileSize: 256 }
+    ).addTo(mapInstanceRef.current);
+    radarLayersRef.current = [newLayer];
+    setCurrentFrame(idx);
+  }, [radarFrames]);
+
+  const togglePlay = () => {
+    if (playing) {
+      clearInterval(animRef.current);
+      setPlaying(false);
+    } else {
+      setPlaying(true);
+      let i = currentFrame;
+      animRef.current = setInterval(() => {
+        i = (i + 1) % radarFrames.length;
+        showFrame(i);
+      }, 600);
+    }
+  };
+
+  const frameTime = radarFrames[currentFrame]
+    ? new Date(radarFrames[currentFrame].time * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+    : "--:--";
+
+  return (
+    <div className="radar-wrap">
+      <div className="radar-header">
+        <span className="radar-title">🛰️ Radar Précipitations</span>
+        <span className="radar-sub">Le Havre & région</span>
+      </div>
+      <div ref={mapRef} className="map-container" />
+      {status && <div className="map-status">{status}</div>}
+      {radarFrames.length > 0 && (
+        <div className="radar-controls">
+          <button className="play-btn" onClick={togglePlay}>{playing ? "⏸" : "▶"}</button>
+          <input
+            type="range" min={0} max={radarFrames.length - 1} value={currentFrame}
+            onChange={e => { showFrame(Number(e.target.value)); }}
+            className="radar-slider"
+          />
+          <span className="radar-time">{frameTime}</span>
+        </div>
+      )}
+      <div className="radar-legend">
+        <span>Léger</span>
+        <div className="legend-bar" />
+        <span>Fort</span>
+      </div>
+    </div>
+  );
+}
+
+function HourlyBar({ hourly }) {
+  const scrollRef = useRef(null);
+  const maxRain = Math.max(...hourly.map(h => h.rain), 1);
+
+  return (
+    <div className="hourly-wrap">
+      <div className="section-title">Prévisions heure par heure</div>
+      <div className="hourly-scroll" ref={scrollRef}>
+        {hourly.map((h, i) => (
+          <div key={i} className="hour-card" style={{ animationDelay: `${i * 0.04}s` }}>
+            <div className="hour-label">{h.h}</div>
+            <div className="hour-icon">{ICONS[h.icon] || "🌡️"}</div>
+            <div className="hour-temp">{h.temp}°</div>
+            <div className="rain-bar-wrap" title={`${h.rain}mm/h`}>
+              <div className="rain-bar-track">
+                <div
+                  className="rain-bar-fill"
+                  style={{ height: `${Math.round((h.rain / maxRain) * 100)}%`, opacity: h.rain > 0 ? 1 : 0.15 }}
+                />
+              </div>
+              {h.rain > 0 && <div className="rain-val">{h.rain}</div>}
+            </div>
+            <div className="hour-wind">{h.wind}<span>km/h</span></div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [weather, setWeather] = useState(MOCK);
+  const [loading, setLoading] = useState(true);
+  const [time, setTime] = useState(new Date());
+
+  useEffect(() => {
+    const t = setInterval(() => setTime(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    fetchHavreWeather()
+      .then(d => setWeather(d))
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  const getDayPart = () => {
+    const h = time.getHours();
+    if (h < 6) return "night";
+    if (h < 9) return "dawn";
+    if (h < 18) return "day";
+    if (h < 21) return "dusk";
+    return "night";
+  };
+
+  const maxRain = Math.max(...weather.hourly.map(h => h.rain), 1);
+
+  return (
+    <>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;900&family=JetBrains+Mono:wght@300;400;500&display=swap');
+
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        :root {
+          --bg: #0b1929;
+          --surface: rgba(255,255,255,0.05);
+          --surface2: rgba(255,255,255,0.09);
+          --border: rgba(255,255,255,0.1);
+          --border2: rgba(255,255,255,0.16);
+          --text: #e8f4ff;
+          --text2: rgba(232,244,255,0.55);
+          --accent: #4fc3f7;
+          --accent2: #0288d1;
+          --rain: #29b6f6;
+          --r: 20px;
+        }
+
+        body { background: var(--bg); }
+
+        .app {
+          min-height: 100vh;
+          background: radial-gradient(ellipse at 20% 0%, #0d2137 0%, #0b1929 60%),
+                      radial-gradient(ellipse at 80% 100%, #0a1f35 0%, transparent 60%);
+          font-family: 'Outfit', sans-serif;
+          color: var(--text);
+          padding: 20px 16px 40px;
+          max-width: 480px;
+          margin: 0 auto;
+        }
+
+        /* Header */
+        .header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 20px;
+          animation: fadeDown .5s ease both;
+        }
+        @keyframes fadeDown { from { opacity:0; transform:translateY(-12px); } to { opacity:1; transform:translateY(0); } }
+        .city-block {}
+        .city-name { font-size: 26px; font-weight: 900; letter-spacing: -0.5px; color: var(--text); }
+        .city-sub { font-size: 12px; color: var(--text2); font-family: 'JetBrains Mono', monospace; }
+        .clock {
+          text-align: right;
+          font-family: 'JetBrains Mono', monospace;
+        }
+        .clock-time { font-size: 22px; font-weight: 500; color: var(--accent); letter-spacing: 1px; }
+        .clock-date { font-size: 11px; color: var(--text2); }
+
+        /* Main weather card */
+        .main-card {
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--r);
+          padding: 20px;
+          margin-bottom: 14px;
+          position: relative;
+          overflow: hidden;
+          animation: fadeUp .5s .1s ease both;
+        }
+        @keyframes fadeUp { from { opacity:0; transform:translateY(16px); } to { opacity:1; transform:translateY(0); } }
+        .main-card::before {
+          content:''; position:absolute; inset:0;
+          background: linear-gradient(135deg, rgba(79,195,247,0.06) 0%, transparent 60%);
+          pointer-events:none;
+        }
+
+        .main-top { display: flex; align-items: flex-start; justify-content: space-between; }
+        .main-temp { font-size: 80px; font-weight: 900; line-height: 1; letter-spacing: -4px; color: var(--text); }
+        .main-right { text-align: right; }
+        .main-icon { font-size: 52px; line-height: 1; }
+        .main-desc { font-size: 13px; color: var(--text2); margin-top: 4px; }
+        .feels { font-size: 12px; color: var(--text2); margin-top: 12px; font-family: 'JetBrains Mono', monospace; }
+        .feels span { color: var(--accent); }
+
+        .divider { height: 1px; background: var(--border); margin: 14px 0; }
+
+        .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        .stat-box {
+          background: var(--surface2);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 10px 12px;
+        }
+        .stat-lbl { font-size: 10px; color: var(--text2); font-family: 'JetBrains Mono', monospace; letter-spacing: .5px; margin-bottom: 4px; }
+        .stat-val { font-size: 17px; font-weight: 700; color: var(--text); }
+        .stat-val small { font-size: 11px; font-weight: 400; color: var(--text2); }
+
+        .sun-row { display: flex; justify-content: space-between; margin-top: 10px; }
+        .sun-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+        .sun-icon { font-size: 18px; }
+        .sun-lbl { font-size: 10px; color: var(--text2); font-family: 'JetBrains Mono', monospace; }
+        .sun-time { font-weight: 600; color: var(--accent); }
+
+        /* Hourly section */
+        .section-title {
+          font-size: 11px;
+          font-weight: 600;
+          letter-spacing: 1.5px;
+          text-transform: uppercase;
+          color: var(--text2);
+          margin-bottom: 10px;
+          font-family: 'JetBrains Mono', monospace;
+        }
+
+        .hourly-wrap { margin-bottom: 14px; animation: fadeUp .5s .2s ease both; }
+        .hourly-scroll {
+          display: flex;
+          gap: 8px;
+          overflow-x: auto;
+          padding-bottom: 8px;
+          scrollbar-width: thin;
+          scrollbar-color: rgba(79,195,247,0.3) transparent;
+        }
+        .hourly-scroll::-webkit-scrollbar { height: 4px; }
+        .hourly-scroll::-webkit-scrollbar-thumb { background: rgba(79,195,247,0.3); border-radius: 2px; }
+
+        .hour-card {
+          flex-shrink: 0;
+          width: 62px;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: 14px;
+          padding: 10px 6px 8px;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 3px;
+          animation: fadeUp .4s ease both;
+          transition: border-color .15s, background .15s;
+        }
+        .hour-card:hover { background: var(--surface2); border-color: var(--border2); }
+        .hour-label { font-size: 10px; color: var(--text2); font-family: 'JetBrains Mono', monospace; }
+        .hour-icon { font-size: 20px; }
+        .hour-temp { font-size: 15px; font-weight: 700; }
+
+        .rain-bar-wrap { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 100%; }
+        .rain-bar-track {
+          width: 6px; height: 28px;
+          background: rgba(255,255,255,0.08);
+          border-radius: 3px;
+          display: flex; align-items: flex-end;
+          overflow: hidden;
+        }
+        .rain-bar-fill {
+          width: 100%;
+          background: linear-gradient(to top, var(--rain), #81d4fa);
+          border-radius: 3px;
+          transition: height .4s ease;
+          min-height: 2px;
+        }
+        .rain-val { font-size: 9px; color: var(--rain); font-family: 'JetBrains Mono', monospace; }
+        .hour-wind { font-size: 10px; color: var(--text2); font-family: 'JetBrains Mono', monospace; }
+        .hour-wind span { font-size: 8px; }
+
+        /* Radar section */
+        .radar-wrap { animation: fadeUp .5s .3s ease both; margin-bottom: 14px; }
+        .radar-header {
+          display: flex; justify-content: space-between; align-items: center;
+          margin-bottom: 10px;
+        }
+        .radar-title { font-size: 11px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--text2); font-family: 'JetBrains Mono', monospace; }
+        .radar-sub { font-size: 11px; color: var(--accent); font-family: 'JetBrains Mono', monospace; }
+
+        .map-container {
+          width: 100%; height: 300px;
+          border-radius: 16px;
+          overflow: hidden;
+          border: 1px solid var(--border2);
+          background: #0d1b2a;
+        }
+
+        .map-status {
+          text-align: center;
+          padding: 8px;
+          font-size: 12px;
+          color: var(--text2);
+          font-family: 'JetBrains Mono', monospace;
+        }
+
+        .radar-controls {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          margin-top: 10px;
+          padding: 8px 12px;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+        }
+        .play-btn {
+          background: var(--accent2);
+          border: none;
+          border-radius: 8px;
+          width: 32px; height: 32px;
+          color: white;
+          font-size: 14px;
+          cursor: pointer;
+          display: flex; align-items: center; justify-content: center;
+          flex-shrink: 0;
+          transition: background .15s;
+        }
+        .play-btn:hover { background: var(--accent); }
+        .radar-slider {
+          flex: 1;
+          accent-color: var(--accent);
+          cursor: pointer;
+        }
+        .radar-time {
+          font-family: 'JetBrains Mono', monospace;
+          font-size: 12px;
+          color: var(--accent);
+          flex-shrink: 0;
+        }
+
+        .radar-legend {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          margin-top: 6px;
+          font-size: 10px;
+          color: var(--text2);
+          font-family: 'JetBrains Mono', monospace;
+        }
+        .legend-bar {
+          flex: 1;
+          height: 6px;
+          border-radius: 3px;
+          background: linear-gradient(to right, #4fc3f7, #0288d1, #0d47a1, #880e4f, #b71c1c);
+        }
+
+        /* Leaflet tooltip override */
+        .havre-tooltip {
+          background: rgba(11,25,41,0.9) !important;
+          border: 1px solid #4fc3f7 !important;
+          color: #4fc3f7 !important;
+          font-family: 'JetBrains Mono', monospace !important;
+          font-size: 11px !important;
+          padding: 3px 8px !important;
+          border-radius: 6px !important;
+          box-shadow: none !important;
+        }
+        .havre-tooltip::before { display: none !important; }
+
+        .loading-pulse {
+          display: flex; align-items: center; gap: 6px;
+          font-size: 12px; color: var(--accent);
+          font-family: 'JetBrains Mono', monospace;
+          justify-content: center; padding: 6px 0;
+        }
+        @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+        .dot { width:6px;height:6px;border-radius:50%;background:var(--accent); animation:blink 1.2s infinite; }
+        .dot:nth-child(2){animation-delay:.2s}
+        .dot:nth-child(3){animation-delay:.4s}
+
+        .footer { text-align:center; font-size:10px; color:var(--text2); font-family:'JetBrains Mono',monospace; margin-top:16px; }
+      `}</style>
+
+      <div className="app">
+        {/* Header */}
+        <div className="header">
+          <div className="city-block">
+            <div className="city-name">Le Havre</div>
+            <div className="city-sub">Seine-Maritime · 76600</div>
+          </div>
+          <div className="clock">
+            <div className="clock-time">{time.toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit",second:"2-digit"})}</div>
+            <div className="clock-date">{time.toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long"})}</div>
+          </div>
+        </div>
+
+        {loading && (
+          <div className="loading-pulse">
+            <div className="dot"/><div className="dot"/><div className="dot"/>
+            <span>Chargement météo...</span>
+          </div>
+        )}
+
+        {/* Main card */}
+        <div className="main-card">
+          <div className="main-top">
+            <div>
+              <div className="main-temp">{weather.temp}°</div>
+              <div className="feels">Ressenti <span>{weather.feels_like}°C</span></div>
+            </div>
+            <div className="main-right">
+              <div className="main-icon">{ICONS[weather.icon] || "🌡️"}</div>
+              <div className="main-desc">{weather.description}</div>
+            </div>
+          </div>
+
+          <div className="divider"/>
+
+          <div className="stat-grid">
+            <div className="stat-box">
+              <div className="stat-lbl">VENT</div>
+              <div className="stat-val">{weather.wind}<small> km/h</small></div>
+              <div style={{fontSize:11,color:"var(--text2)"}}>{weather.wind_dir}</div>
+            </div>
+            <div className="stat-box">
+              <div className="stat-lbl">HUMIDITÉ</div>
+              <div className="stat-val">{weather.humidity}<small>%</small></div>
+            </div>
+            <div className="stat-box">
+              <div className="stat-lbl">PRESSION</div>
+              <div className="stat-val">{weather.pressure}<small> hPa</small></div>
+            </div>
+          </div>
+
+          <div className="sun-row" style={{marginTop:12}}>
+            <div className="sun-item">
+              <span className="sun-icon">🌅</span>
+              <div>
+                <div className="sun-lbl">LEVER</div>
+                <div className="sun-time">{weather.sunrise}</div>
+              </div>
+            </div>
+            <div className="sun-item">
+              <span className="sun-icon">🌇</span>
+              <div>
+                <div className="sun-lbl">COUCHER</div>
+                <div className="sun-time">{weather.sunset}</div>
+              </div>
+            </div>
+            <div className="sun-item">
+              <span className="sun-icon">👁️</span>
+              <div>
+                <div className="sun-lbl">VISIBILITÉ</div>
+                <div className="sun-time">{weather.visibility} km</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Hourly forecast */}
+        <HourlyBar hourly={weather.hourly} />
+
+        {/* Radar map */}
+        <RadarMap />
+
+        <div className="footer">Météo · Le Havre · Radar RainViewer · Données Claude AI</div>
+      </div>
+    </>
+  );
+}
